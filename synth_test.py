@@ -1,5 +1,8 @@
-"""Sanity test of load_results / route / stats on SYNTHETIC data (no GPU, no models).
+"""Generate synthetic per-item logs for a GPU-free smoke test of stats.py / route.py.
+  rm -rf /tmp/synth
   PROJ_ROOT=/tmp/synth python synth_test.py
+  PROJ_ROOT=/tmp/synth python stats.py
+  PROJ_ROOT=/tmp/synth python route.py --lam 0.05
 Planted truth: TT >> D in low tier, TT ~ D (slightly worse) in high tier; margin informative except near chance."""
 import json, numpy as np
 from config import RESULTS, CACHE, LANGS
@@ -34,7 +37,7 @@ for model, shift in [("qwen3-1.7b", -.05), ("qwen3-4b", 0.0)]:
             if cond == "TT" and lang == "eng_Latn":
                 continue
             lps = make(min(.97, max(.25, tab[tier] + shift)), informative=(tier != "low" or cond == "TT"))
-            rows = [dict(id=f"{pids[i]}#{i}", pid=pids[i], gold=int(gold[i]), lp=lps[i]) for i in range(N)]
+            rows = [dict(id=f"{pids[i]}#{i}", pid=pids[i], gold=int(gold[i]), lp=lps[i], perm=[0, 1, 2, 3]) for i in range(N)]
             append_jsonl(RESULTS / model / cond / f"{lang}.jsonl", rows)
             append_jsonl(RESULTS / model / cond / f"{lang}.time.jsonl", [dict(id="t", n=N, sec=N * (.12 if cond == "D" else .05), tokens=1)])
         if lang != "eng_Latn":

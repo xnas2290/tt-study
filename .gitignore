@@ -3,6 +3,14 @@ __pycache__/
 .ipynb_checkpoints/
 *.egg-info/
 .venv/
-out/
-cache/
-results/
+.pytest_cache/
+
+# Generated data caches and unpublished intermediates. The paper release does track
+# results/ (per-item logs), out/ (regenerated analysis outputs), and
+# cache/tt/*.time.json (NLLB aggregate timing records).
+cache/belebele/
+cache/nllb/
+cache/rt/
+cache/instr.json
+cache/tt/*.json
+!cache/tt/*.time.json

@@ -4,7 +4,7 @@ import zlib
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from config import CACHE, RESULTS, LANGS, LETTERS, PAPER_MODELS
+from config import CACHE, RESULTS, LANGS, LETTERS, PAPER_MODELS, BELEBELE_ID, BELEBELE_REVISION
 
 
 # ---------------------------------------------------------------- data
@@ -13,7 +13,7 @@ def load_belebele(lang: str):
     path = CACHE / "belebele" / f"{lang}.jsonl"
     if not path.exists():
         from datasets import load_dataset
-        ds = load_dataset("facebook/belebele", lang, split="test")
+        ds = load_dataset(BELEBELE_ID, lang, split="test", revision=BELEBELE_REVISION)
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             for r in ds:

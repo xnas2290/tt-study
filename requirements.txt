@@ -1,11 +1,18 @@
-torch
-transformers>=4.50
-accelerate
-bitsandbytes
-datasets
-sentencepiece
-numpy
-pandas
-scipy
-scikit-learn
-statsmodels
+# Full inference + analysis environment (GPU scoring/translation and CPU analysis).
+# Pinned on 2026-12-19 to releases available on PyPI; install a torch/CUDA wheel
+# matching the local GPU driver if the default wheel is not appropriate. The CPU
+# analysis pins below were verified locally on Python 3.14.6; the GPU stack was not
+# re-run on a T4 for this release. Original Colab versions were not recorded; see
+# ENVIRONMENT.md.
+torch==2.16.0
+transformers==5.27.1
+accelerate==1.16.0
+bitsandbytes==0.51.0
+datasets==5.2.0
+sentencepiece==0.2.3
+numpy==2.4.6
+pandas==3.0.3
+scipy==1.18.0
+scikit-learn==1.9.0
+statsmodels==0.14.6
+matplotlib==3.11.0

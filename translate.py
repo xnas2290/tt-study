@@ -4,6 +4,10 @@ Design choices (deviation from the plan, on purpose):
   * passage -> split into sentences, translate each, re-join (unique passages once, keyed by link)
   * question and each option are translated as SEPARATE segments. Joint translation with
     delimiters is brittle with NLLB (it drops/merges newlines) and silently misaligns options.
+  * per-language aggregate wall-clock time is recorded in cache/tt/<lang>.time.json
+    (sec, n); it includes cache hits and warm-up and is NOT used in the paper's cost
+    results, which are token/workload proxies. NLLB token counts and per-segment
+    timings were not logged.
 Usage:
   python translate.py --langs all                 # TT cache for the 11 non-English languages
   python translate.py --instr                     # localised instruction for FACTORIAL_LANGS
@@ -12,7 +16,7 @@ Usage:
 import argparse, json, re, time
 from pathlib import Path
 import torch
-from config import CACHE, NLLB_ID, NON_EN, FACTORIAL_LANGS, RT_PIVOT, INSTR_EN
+from config import CACHE, NLLB_ID, NLLB_REVISION, NON_EN, FACTORIAL_LANGS, RT_PIVOT, INSTR_EN
 from common import load_belebele
 
 _SPLIT = re.compile(r"(?<=[.!?؟।॥።፧])\s+|(?<=[。！？])")
@@ -35,8 +39,9 @@ def split_sentences(text: str, max_chars: int = 300):
 class Translator:
     def __init__(self, bs: int = 32, beams: int = 2, dtype=torch.float16):
         from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
-        self.tok = AutoTokenizer.from_pretrained(NLLB_ID)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(NLLB_ID, torch_dtype=dtype).cuda().eval()
+        self.tok = AutoTokenizer.from_pretrained(NLLB_ID, revision=NLLB_REVISION)
+        self.model = AutoModelForSeq2SeqLM.from_pretrained(
+            NLLB_ID, revision=NLLB_REVISION, torch_dtype=dtype).cuda().eval()
         self.bs, self.beams = bs, beams
         self.memo, self.memo_path = {}, None
 

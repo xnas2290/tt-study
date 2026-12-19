@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this code, data, or analysis, please cite the paper and this release."
+title: "When Is External Translation Worth It for Small LLMs? A Cost-Accuracy Profile on Belebele"
+type: software
+version: "1.0-paper"
+date-released: "2026-12-19"
+license: MIT
+repository-code: "https://github.com/xnas2290/tt-study"
+url: "https://github.com/xnas2290/tt-study"
+keywords:
+  - translate-test
+  - small language models
+  - Belebele
+  - NLLB
+  - low-resource languages
+  - selective routing
+  - Moroccan Arabic
+authors:
+  - family-names: Haddaoui
+    given-names: Anas
+    affiliation: "Ibn Tofail University, Kenitra, Morocco"
+    email: anas.haddaoui@uit.ac.ma
+  - family-names: Fakhri
+    given-names: Youssef
+    affiliation: "Ibn Tofail University, Kenitra, Morocco"
+    email: fakhri@uit.ac.ma

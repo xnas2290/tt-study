@@ -1,5 +1,14 @@
 """Letter-logit scorer: one forward pass per item, no generation.
 
+Scoring (exact procedure used for all released logs):
+  * take the logits at the first answer position;
+  * for each letter A-D, take logsumexp over the token IDs whose decoded text is
+    that bare letter with or without a leading space (letter_token_ids);
+  * apply a log-softmax over the four letter scores and map back to original
+    option order.
+  Exact top-2 ties in the resulting log-probabilities are resolved by taking the
+  earlier letter (numpy argmax returns the first maximum).
+
 Conditions
   D     native text (language L), English instruction           (lang=eng_Latn gives the EN upper bound)
   TT    NLLB-translated-to-English text, English instruction    (needs cache/tt/<lang>.json)
@@ -16,16 +25,18 @@ import numpy as np
 import torch
 from config import MODELS, RESULTS, CACHE, LANGS, INSTR_EN, LETTERS, SEED, FACTORIAL_LANGS
 from common import load_belebele, build_user_text, perm_for, read_ids, append_jsonl
+from scoring import letter_token_ids
 
 
 def load_model(key, dtype):
     from transformers import AutoTokenizer, AutoModelForCausalLM
     cfg = MODELS[key]
-    tok = AutoTokenizer.from_pretrained(cfg["hf"])
+    rev = cfg["revision"]
+    tok = AutoTokenizer.from_pretrained(cfg["hf"], revision=rev)
     tok.padding_side = "left"
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    kw = dict(device_map={"": 0})
+    kw = dict(device_map={"": 0}, revision=rev)
     if cfg["bnb4"]:
         from transformers import BitsAndBytesConfig
         kw["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=dtype,
@@ -34,21 +45,6 @@ def load_model(key, dtype):
         kw["torch_dtype"] = dtype
     model = AutoModelForCausalLM.from_pretrained(cfg["hf"], **kw).eval()
     return tok, model
-
-
-def letter_token_ids(tok):
-    """Token ids whose decoded text is the bare letter, with and without a leading space.
-    Scores use logsumexp over these variants. ALWAYS eyeball the printed list on day 1."""
-    ids = []
-    for L in LETTERS:
-        cand = set()
-        for s in (L, " " + L):
-            e = tok.encode(s, add_special_tokens=False)
-            if e and tok.decode([e[-1]]).strip() == L:
-                cand.add(e[-1])
-        assert cand, f"no token found for letter {L}"
-        ids.append(sorted(cand))
-    return ids
 
 
 def get_items(cond, lang):

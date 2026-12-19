@@ -11,12 +11,20 @@ Protocol (matches the paper):
     transductive in the margin distribution).
   * Nested bootstrap: the cluster bootstrap resamples passages and re-selects tau in
     every replicate (fold assignment fixed), so intervals include calibration variance.
+    A fixed-threshold interval (tau frozen at the full-sample estimate) is also
+    reported for comparison; the paper quotes both.
   * Baselines: always-D, always-TT, random routing at the same per-language rates
-    (closed-form expectation), low-tier static policy, language router (LOLO, 10
-    calibration points), best static language policy (label-informed) and oracle.
+    (closed-form expectation; it pays only the chosen pass), low-tier static
+    policy, language router (LOLO, 10 calibration points; not passage-disjoint),
+    best static language policy (label-informed) and oracle. Table IV's random
+    token count uses the macro closed form
+    (1 - mean(rate))*mean(t_D) + mean(rate)*mean(t_TT); router_cost.csv also
+    reports the exact per-language mixture mean_l((1-rate_l)*tD_l + rate_l*tT_l).
   * Cost: hardware-neutral proxies only (no seconds). Padded LLM input tokens per item
     from the batch logs, NLLB workload in unique passages and question-option blocks
-    (one per item), and the break-even NLLB cost per item.
+    (one per item), and the break-even NLLB cost per item. Learned routers pay the
+    direct pass always and the TT pass when routed; fixed/random policies pay only
+    the selected pass.
 
 Usage:
   python route.py                 # lambda sweep, default lam0 = 0.05
@@ -139,6 +147,78 @@ def choose_theta(s, aD, aT, lam):
     return 0.5 * (so[k - 1] + so[k])
 
 
+# ------------------------------------------------------------------ cost helpers
+def random_mix_tokens(tD, tT, rates):
+    """Closed-form random-router token expectation reported in Table IV.
+
+    Table IV uses macro token counts and the macro translation rate:
+        (1 - mean(rate)) * mean(tD) + mean(rate) * mean(tT),
+    matching the paper's closed-form expectation (NLLB cost excluded). The exact
+    per-language mixture is reported separately by random_mix_tokens_per_language.
+    """
+    tD = np.asarray(tD, float)
+    tT = np.asarray(tT, float)
+    rates = np.asarray(rates, float)
+    r = float(np.mean(rates))
+    return float((1.0 - r) * np.mean(tD) + r * np.mean(tT))
+
+
+def random_mix_tokens_per_language(tD, tT, rates):
+    """Exact per-language random-routing average: mean_l((1-r_l) tD_l + r_l tT_l)."""
+    tD = np.asarray(tD, float)
+    tT = np.asarray(tT, float)
+    rates = np.asarray(rates, float)
+    return float(np.mean((1.0 - rates) * tD + rates * tT))
+
+
+def router_llm_tokens(tD, tT, rates):
+    """Learned-router LLM tokens per item: direct pass always, plus TT pass if routed."""
+    return float(np.mean(np.asarray(tD, float) + np.asarray(rates, float) * np.asarray(tT, float)))
+
+
+def breakeven_cost(tokD, tokT, rho, nllb_share):
+    """Break-even NLLB cost c per item under always-TT (scored-token units).
+
+    Router LLM tokens are t_D + rho*t_TT; router NLLB share is nllb_share.
+    Router is cheaper than always-TT (LLM t_TT + NLLB c) iff
+        c > (t_D - (1-rho)*t_TT) / (1 - nllb_share).
+    """
+    tokD, tokT, rho, nllb_share = map(float, (tokD, tokT, rho, nllb_share))
+    if not (np.isfinite(tokD) and np.isfinite(tokT)):
+        return np.nan
+    num = tokD - (1.0 - rho) * tokT
+    if nllb_share >= 1.0:
+        return np.inf if num >= 0 else -np.inf
+    return num / (1.0 - nllb_share)
+
+
+def workload_for_language(mask, pidx, N, P):
+    """Question blocks (items) and unique passages routed for one language."""
+    mask = np.asarray(mask, bool)
+    n_items = int(mask.sum())
+    n_pass = int(len(np.unique(pidx[mask]))) if n_items else 0
+    return dict(items=n_items, passages=n_pass,
+                item_rate=100.0 * n_items / N, passage_rate=100.0 * n_pass / P)
+
+
+def language_router_decisions(s_lang, aD_lang, aT_lang, lam):
+    """LOLO language router: for each held-out language h fit theta on the other 10
+    calibration languages (mean margins vs. accuracies) and translate h iff
+    mean_margin[h] < theta. Returns (translates, thetas). Not passage-disjoint.
+    """
+    langs = list(s_lang)
+    translates, thetas = {}, {}
+    for h in langs:
+        tr = [l for l in langs if l != h]
+        s = np.array([s_lang[l] for l in tr])
+        aD = np.array([aD_lang[l] for l in tr])
+        aT = np.array([aT_lang[l] for l in tr])
+        th = choose_theta(s, aD, aT, lam)
+        thetas[h] = float(th)
+        translates[h] = bool(s_lang[h] < th)
+    return translates, thetas
+
+
 # ------------------------------------------------------------------ passage-disjoint router
 def router_cv(m, D, cor, pas, W, fold, K, lams, quantile_grid, chunk=200):
     """Router evaluation for passage multiplicities W (R x P); R=1 gives the point estimate.
@@ -237,7 +317,7 @@ def main():
     qgrid = lambda x: np.quantile(x, np.linspace(0, 1, GRID_Q))
 
     summary_rows, lang_rows, diag_rows, fold_rows, work_rows, cost_rows = [], [], [], [], [], []
-    compare_rows, sweep_rows = [], []
+    compare_rows, sweep_rows, pareto_rows = [], [], []
 
     for m in PAPER_TT_MODELS:
         if (m, "D", NON_EN[0]) not in D or (m, "TT", NON_EN[0]) not in D:
@@ -246,6 +326,13 @@ def main():
         marg = {l: margin(D[(m, "D", l)]["lp"]) for l in NON_EN}
         cD = {l: cor[(m, "D", l)] for l in NON_EN}
         cT = {l: cor[(m, "TT", l)] for l in NON_EN}
+        # global-threshold Pareto curve (Fig. 3a/b; not cross-validated)
+        allm = np.concatenate([marg[l] for l in NON_EN])
+        for tau in np.unique(np.concatenate([[-np.inf], np.quantile(allm, np.linspace(0, 1, 201)), [np.inf]])):
+            pareto_rows.append(dict(
+                model=m, tau=float(tau),
+                acc=float(np.mean([np.where(marg[l] < tau, cT[l], cD[l]).mean() for l in NON_EN]) * 100),
+                rate=float(np.mean([(marg[l] < tau).mean() for l in NON_EN]) * 100)))
         s_lang = {l: float(marg[l].mean()) for l in NON_EN}
         aD_lang = {l: float(cD[l].mean()) for l in NON_EN}
         aT_lang = {l: float(cT[l].mean()) for l in NON_EN}
@@ -262,6 +349,9 @@ def main():
         b = bs_pd[lam0]
         p0 = pt[lam0]
         tau_pt = p0["tau"][0]                                       # (L, K)
+        routed_pt = pd_routed(marg, tau_pt, fold, pidx)
+        vec_pt = {l: np.where(routed_pt[l], cT[l], cD[l]).astype(float) for l in NON_EN}
+        fixed_ci = bs.macro(vec_pt)                                 # tau frozen at point estimate
 
         # ---------------- plain LOLO baselines (for the comparison reported in the paper)
         taus_exact, routed_exact = {}, {}
@@ -281,13 +371,18 @@ def main():
         fold1 = np.zeros(P, int)
         pt_lolo, _, _ = router_cv(m, D, cor, pas, W1, fold1, 1, [lam0], qgrid)
         bs_lolo, _, _ = router_cv(m, D, cor, pas, W, fold1, 1, [lam0], qgrid)
+        p_lolo = pt_lolo[lam0]
+        acc_lolo_b = bs_lolo[lam0]["acc_l"].mean(1) * 100
         compare_rows.append(dict(model=m, protocol="lolo_grid_nested", lam=lam0,
-                                 acc=float(bs_lolo[lam0]["acc_l"].mean(1).mean() * 100),
-                                 acc_lo=float(np.percentile(bs_lolo[lam0]["acc_l"].mean(1) * 100, 2.5)),
-                                 acc_hi=float(np.percentile(bs_lolo[lam0]["acc_l"].mean(1) * 100, 97.5)),
-                                 rate=float(pt_lolo[lam0]["rate_l"][0].mean() * 100)))
-        compare_rows.append(dict(model=m, protocol=f"passage_disjoint_K{a.folds}", lam=lam0,
-                                 acc=float(b["acc_l"].mean(1).mean() * 100),
+                                 acc=float(p_lolo["acc_l"][0].mean() * 100),
+                                 acc_lo=float(np.percentile(acc_lolo_b, 2.5)),
+                                 acc_hi=float(np.percentile(acc_lolo_b, 97.5)),
+                                 rate=float(p_lolo["rate_l"][0].mean() * 100)))
+        compare_rows.append(dict(model=m, protocol=f"passage_disjoint_K{a.folds}_fixed_tau", lam=lam0,
+                                 acc=fixed_ci["pt"], acc_lo=fixed_ci["lo"], acc_hi=fixed_ci["hi"],
+                                 rate=float(np.mean([routed_pt[l].mean() for l in NON_EN]) * 100)))
+        compare_rows.append(dict(model=m, protocol=f"passage_disjoint_K{a.folds}_nested", lam=lam0,
+                                 acc=float(p0["acc_l"][0].mean() * 100),
                                  acc_lo=float(np.percentile(b["acc_l"].mean(1) * 100, 2.5)),
                                  acc_hi=float(np.percentile(b["acc_l"].mean(1) * 100, 97.5)),
                                  rate=float(p0["rate_l"][0].mean() * 100)))
@@ -336,9 +431,11 @@ def main():
         add_summary("always_TT", float(np.mean(list(aT_lang.values())) * 100), np.nan, np.nan, 100.0, tokT)
         rnd_pt = float(p0["rand_l"][0].mean() * 100)
         add_summary("random_same_rate", rnd_pt, np.nan, np.nan, float(rates_l.mean() * 100),
-                    tokD + float(rates_l.mean()) * tokT if np.isfinite(tokD) else np.nan)
+                    random_mix_tokens(tD, tT, rates_l) if np.isfinite(tokD) else np.nan)
+        add_summary("margin_pd_fixed_threshold", fixed_ci["pt"], fixed_ci["lo"], fixed_ci["hi"],
+                    float(rates_l.mean() * 100), router_llm_tokens(tD, tT, rates_l) if np.isfinite(tokD) else np.nan)
         add_summary("margin_pd", pt_acc, float(np.percentile(acc_b, 2.5)), float(np.percentile(acc_b, 97.5)),
-                    float(rates_l.mean() * 100), float((tD + rates_l * tT).mean()) if np.isfinite(tokD) else np.nan)
+                    float(rates_l.mean() * 100), router_llm_tokens(tD, tT, rates_l) if np.isfinite(tokD) else np.nan)
         add_summary("margin_pd_vs_TT", pt_vsTT, float(np.percentile(vsTT_b, 2.5)), float(np.percentile(vsTT_b, 97.5)), np.nan)
         add_summary("margin_pd_vs_D", pt_vsD, float(np.percentile(vsD_b, 2.5)), float(np.percentile(vsD_b, 97.5)), np.nan)
         add_summary("margin_pd_vs_rand", pt_vsR, float(np.percentile(vsR_b, 2.5)), float(np.percentile(vsR_b, 97.5)), np.nan)
@@ -348,30 +445,24 @@ def main():
         # ---------------- language router LOLO (10 calibration points; not passage-disjoint)
         lang_router = {}
         for lam in LAMBDAS:
-            tr_lang, thetas = {}, {}
-            for h in NON_EN:
-                tr = [l for l in NON_EN if l != h]
-                s = np.array([s_lang[l] for l in tr]); aD = np.array([aD_lang[l] for l in tr])
-                aT = np.array([aT_lang[l] for l in tr])
-                th = choose_theta(s, aD, aT, lam)
-                thetas[h] = float(th)
-                tr_lang[h] = np.full(N, s_lang[h] < th)
+            dec, thetas = language_router_decisions(s_lang, aD_lang, aT_lang, lam)
+            tr_lang = {l: np.full(N, dec[l]) for l in NON_EN}
             lang_router[lam] = (tr_lang, thetas)
+            n_tr = int(sum(dec[l] for l in NON_EN))
             sweep_rows.append(dict(model=m, lam=lam, method="language_lolo",
-                                   acc=float(np.mean([np.where(tr_lang[l], cT[l], cD[l]).mean() for l in NON_EN]) * 100),
-                                   rate=float(np.mean([tr_lang[l][0] for l in NON_EN]) * 100),
-                                   n_lang_translated=int(sum(tr_lang[l][0] for l in NON_EN))))
+                                   acc=float(np.mean([np.where(dec[l], cT[l], cD[l]).mean() for l in NON_EN]) * 100),
+                                   rate=float(n_tr / len(NON_EN) * 100),
+                                   n_lang_translated=n_tr))
             if lam == lam0:
                 vec = {l: np.where(tr_lang[l], cT[l], cD[l]).astype(np.float64) for l in NON_EN}
                 sm = bs.macro(vec)
-                rate = float(np.mean([tr_lang[l][0] for l in NON_EN]) * 100)
-                trl = [l for l in NON_EN if tr_lang[l][0]]
-                tok_lang = float(np.mean([tD[i] + (tT[i] if l in trl else 0.0) for i, l in enumerate(NON_EN)]))
+                rate = float(n_tr / len(NON_EN) * 100)
+                tok_lang = float(np.mean([tD[i] + (tT[i] if dec[l] else 0.0) for i, l in enumerate(NON_EN)]))
                 add_summary("language_lolo", sm["pt"], sm["lo"], sm["hi"], rate, tok_lang)
                 for row in lang_rows:
                     if row["model"] == m and row["lang"] in tr_lang:
                         row["acc_language_lolo"] = float(np.where(tr_lang[row["lang"]], cT[row["lang"]], cD[row["lang"]]).mean() * 100)
-                        row["rate_language_lolo"] = float(tr_lang[row["lang"]][0] * 100)
+                        row["rate_language_lolo"] = float(dec[row["lang"]] * 100)
 
         # ---------------- label-informed upper bounds and static low-tier baseline
         vec_low = {l: (cT[l] if LANGS[l] == "low" else cD[l]).astype(np.float64) for l in NON_EN}
@@ -400,16 +491,14 @@ def main():
                               rate_mean=float(np.mean(rates_))))
 
         # ---------------- NLLB workload: unique passages + question blocks (items)
-        routed = pd_routed(marg, tau_pt, fold, pidx)
-        tot_items = tot_pass = 0
-        for li, l in enumerate(NON_EN):
-            n_items = int(routed[l].sum())
-            n_pass = int(len(np.unique(pidx[routed[l]])))
-            tot_items += n_items; tot_pass += n_pass
-            work_rows.append(dict(model=m, scope=l, items=n_items, passages=n_pass,
-                                  item_rate=n_items / N * 100, passage_rate=n_pass / P * 100))
-        item_rate_macro = float(np.mean([routed[l].sum() / N for l in NON_EN]) * 100)
-        pass_rate_macro = float(np.mean([len(np.unique(pidx[routed[l]])) / P for l in NON_EN]) * 100)
+        routed = routed_pt
+        wl = {l: workload_for_language(routed[l], pidx, N, P) for l in NON_EN}
+        tot_items = sum(wl[l]["items"] for l in NON_EN)
+        tot_pass = sum(wl[l]["passages"] for l in NON_EN)
+        for l in NON_EN:
+            work_rows.append(dict(model=m, scope=l, **wl[l]))
+        item_rate_macro = float(np.mean([wl[l]["item_rate"] for l in NON_EN]))
+        pass_rate_macro = float(np.mean([wl[l]["passage_rate"] for l in NON_EN]))
         work_rows.append(dict(model=m, scope="__macro__", items=tot_items, passages=tot_pass,
                               item_rate=item_rate_macro, passage_rate=pass_rate_macro))
         work_rows.append(dict(model=m, scope="__all_TT__", items=N, passages=P, item_rate=100.0, passage_rate=100.0))
@@ -429,14 +518,20 @@ def main():
         rho = float(rates_l.mean())
         rho_N = pass_rate_macro / 100.0
         saved = tokD - tokT
-        c_item = (tokD - (1 - rho) * tokT) / (1 - rho) if rho < 1 else np.inf
-        c_pass = (tokD - (1 - rho) * tokT) / (1 - rho_N) if rho_N < 1 else np.inf
+        tok_router_item = router_llm_tokens(tD, tT, rates_l)
+        tok_lang_router = float(np.mean(
+            [tD[i] + (tT[i] if lang_router[lam0][0][l][0] else 0.0)
+             for i, l in enumerate(NON_EN)]))
+        c_item = breakeven_cost(tokD, tokT, rho, rho)
+        c_pass = breakeven_cost(tokD, tokT, rho, rho_N)
         cost_rows.append(dict(model=m, lam=lam0, acc=pt_acc, rate_item=rho * 100,
                               rate_passage=rho_N * 100, tok_D=tokD, tok_TT=tokT,
-                              tok_router_item=float((tD + rates_l * tT).mean()),
-                              tok_language_router=float(np.mean(
-                                  [tD[i] + (tT[i] if lang_router[lam0][0][l][0] else 0.0)
-                                   for i, l in enumerate(NON_EN)])),
+                              tok_saved_TT_vs_D=saved,
+                              tok_router_item=tok_router_item,
+                              tok_router_rel_to_D_pct=100.0 * (tok_router_item / tokD - 1.0),
+                              tok_language_router=tok_lang_router,
+                              tok_random_macro_mix=random_mix_tokens(tokD, tokT, rates_l),
+                              tok_random_per_language_mix=random_mix_tokens_per_language(tD, tT, rates_l),
                               alwaysTT_cheaper_than_D_if_c_lt=saved,
                               breakeven_c_if_router_nllb_is_item_blocks=c_item,
                               breakeven_c_if_router_nllb_is_passages=c_pass))
@@ -450,6 +545,7 @@ def main():
     cost = pd.DataFrame(cost_rows)
     comp = pd.DataFrame(compare_rows)
     sweep = pd.DataFrame(sweep_rows)
+    pareto = pd.DataFrame(pareto_rows)
 
     summary.to_csv(OUT / f"router_summary_lam{lam0}.csv", index=False)
     sweep.to_csv(OUT / "router_lambda_sweep.csv", index=False)
@@ -459,6 +555,7 @@ def main():
     work.to_csv(OUT / "router_workload.csv", index=False)
     cost.to_csv(OUT / "router_cost.csv", index=False)
     comp.to_csv(OUT / "router_protocol_comparison.csv", index=False)
+    pareto.to_csv(OUT / "router_pareto_global.csv", index=False)
 
     pd.set_option("display.width", 200)
     print("=== protocol comparison (lambda = %.2f) ===" % lam0)

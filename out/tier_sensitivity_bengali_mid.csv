@@ -1,0 +1,7 @@
+model,tier,langs,delta,delta_lo,delta_hi
+qwen3-1.7b,H,"fra_Latn,zho_Hans,rus_Cyrl",-5.148148148148148,-7.190664060200538,-3.1445669302319104
+qwen3-1.7b,M,"arb_Arab,hin_Deva,tur_Latn,ben_Beng",6.277777777777779,4.320961848135761,8.371137567470539
+qwen3-1.7b,L,"ary_Arab,swh_Latn,yor_Latn,amh_Ethi",14.25,11.84938716570218,16.5759095020965
+qwen3-4b,H,"fra_Latn,zho_Hans,rus_Cyrl",-8.962962962962962,-10.577414058766333,-7.345248928828727
+qwen3-4b,M,"arb_Arab,hin_Deva,tur_Latn,ben_Beng",-3.694444444444444,-5.43974461292897,-1.9952572805311615
+qwen3-4b,L,"ary_Arab,swh_Latn,yor_Latn,amh_Ethi",11.666666666666666,9.474708783552536,13.934901892786828

@@ -1,0 +1,13 @@
+\begin{tabular}{@{}lrrrrrr@{}}\toprule
+ & \multicolumn{3}{c}{Qwen3-1.7B} & \multicolumn{3}{c}{Qwen3-4B}\\\cmidrule(lr){2-4}\cmidrule(l){5-7}
+Policy & Acc. & NLLB & Tok. & Acc. & NLLB & Tok.\\\midrule
+Always-D & 47.3 & 0 & 405 & 65.2 & 0 & 401\\
+Always-TT & 53.4 & 100 & 196 & 65.7 & 100 & 194\\
+Random, same rates & 51.7 & 62 & 274 & 67.2 & 36 & 327\\
+Translate low tier only & 53.4 & 45 & 272 & 69.2 & 45 & 269\\
+Language router (LOLO) & 51.8 & 45 & 493 & 67.2 & 27 & 453\\
+Margin router$^\ddagger$ & \textbf{53.9} & 62 & 526 & \textbf{69.8} & 36 & 470\\
+\midrule
+Best static language policy$^\dagger$ & 54.8 & 73 & 214 & 69.8 & 27 & 330\\
+Oracle$^\dagger$ & 67.3 & 20 & 444 & 79.3 & 14 & 428\\
+\bottomrule\end{tabular}

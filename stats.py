@@ -23,12 +23,13 @@ Usage:
   python stats.py
 """
 import argparse
+import json
 import warnings
 import numpy as np
 import pandas as pd
 from scipy import stats as sstats
 
-from config import OUT, LANGS, TIERS, NON_EN, PAPER_MODELS, PAPER_TT_MODELS, MODELS
+from config import OUT, CACHE, LANGS, TIERS, NON_EN, PAPER_MODELS, PAPER_TT_MODELS, MODELS
 from common import load_panel
 
 B = 2000                    # bootstrap resamples
@@ -88,27 +89,94 @@ def holm(p):
     return adj
 
 
-def signflip_tests(ids, pidx, cor, model):
+def signflip_tests(ids, pidx, cor, model, n_flips=N_FLIPS, seed=FLIP_SEED, chunk=FLIP_CHUNK):
     """Passage-level sign-flip test of TT vs D per language, Holm over the 11 languages.
 
     Statistic: |sum_p sum_{i in p} (correct_TT - correct_D)|; signs are flipped at the
-    passage level (10^5 draws). p = (count + 1) / (N_FLIPS + 1).
+    passage level (10^5 draws by default). Each draw is two-sided; p = (count + 1) /
+    (n_flips + 1). The RNG stream is shared sequentially across languages, exactly as
+    in the reference analysis. Holm adjustment is applied over the 11 non-English
+    languages of each model.
     """
     P = int(pidx.max() + 1)
-    rng = np.random.default_rng(FLIP_SEED)
+    rng = np.random.default_rng(seed)
     pv = {}
     for l in NON_EN:
         d = np.bincount(pidx, weights=(cor[(model, "TT", l)].astype(float) - cor[(model, "D", l)].astype(float)),
                         minlength=P)
         obs = abs(d.sum())
         cnt = 0
-        for _ in range(N_FLIPS // FLIP_CHUNK):
-            s = rng.choice([-1.0, 1.0], size=(FLIP_CHUNK, P))
+        done = 0
+        while done < n_flips:
+            m = min(chunk, n_flips - done)
+            s = rng.choice([-1.0, 1.0], size=(m, P))
             cnt += int((np.abs(s @ d) >= obs - 1e-9).sum())
-        pv[l] = (cnt + 1) / (N_FLIPS + 1)
+            done += m
+        pv[l] = (cnt + 1) / (n_flips + 1)
     langs = list(NON_EN)
     adj = dict(zip(langs, holm([pv[l] for l in langs])))
     return pv, adj
+
+
+def prior_corrected_correct(lp, gold):
+    """Label-free prior correction: subtract each letter's mean log-probability
+    within the given language/condition, then predict argmax and score vs gold."""
+    lp = np.asarray(lp, float)
+    gold = np.asarray(gold, int)
+    adj = lp - lp.mean(0, keepdims=True)
+    return adj.argmax(1) == gold
+
+
+def tie_diagnostics(D, models, conds=("D", "TT")):
+    """Exact top-2 ties and sensitivity of direct macro accuracy to the tie rule.
+
+    score.py keeps the four log-probabilities; predictions use argmax, so exact top-2
+    ties go to the earlier letter. The opposite rule takes the later tied letter:
+    pred_second = 3 - argmax(reversed lp). Returns one row for the overall panel and
+    one row per model (direct macro accuracy over the 11 non-English languages).
+    """
+    total_rows = total_ties = 0
+    model_rows = []
+    for m in models:
+        rows_m = ties_m = ties_D = ties_TT = 0
+        for c in conds:
+            for l in LANGS:
+                if (m, c, l) not in D:
+                    continue
+                lp = D[(m, c, l)]["lp"]
+                s = np.sort(lp, axis=1)
+                t = int(np.sum(s[:, -1] == s[:, -2]))
+                rows_m += len(lp); ties_m += t
+                if c == "D":
+                    ties_D += t
+                elif c == "TT":
+                    ties_TT += t
+        mf = ms = np.nan
+        first_acc, second_acc = [], []
+        for l in NON_EN:
+            if (m, "D", l) not in D:
+                continue
+            lp = D[(m, "D", l)]["lp"]
+            gold = D[(m, "D", l)]["gold"]
+            pred_first = lp.argmax(1)                       # earlier letter on ties
+            pred_second = 3 - lp[:, ::-1].argmax(1)          # later letter on ties
+            first_acc.append(float((pred_first == gold).mean() * 100))
+            second_acc.append(float((pred_second == gold).mean() * 100))
+        if first_acc:
+            mf, ms = float(np.mean(first_acc)), float(np.mean(second_acc))
+        total_rows += rows_m; total_ties += ties_m
+        model_rows.append(dict(scope=m, rows=rows_m, ties=ties_m,
+                               ties_D=ties_D, ties_TT=ties_TT,
+                               ties_share_pct=100.0 * ties_m / rows_m if rows_m else np.nan,
+                               direct_macro_first=mf, direct_macro_second=ms,
+                               direct_macro_delta_pts=ms - mf if np.isfinite(mf) else np.nan))
+    overall = dict(scope="overall", rows=total_rows, ties=total_ties,
+                   ties_D=int(sum(r["ties_D"] for r in model_rows)),
+                   ties_TT=int(sum(r["ties_TT"] for r in model_rows)),
+                   ties_share_pct=100.0 * total_ties / total_rows if total_rows else np.nan,
+                   direct_macro_first=np.nan, direct_macro_second=np.nan,
+                   direct_macro_delta_pts=np.nan)
+    return pd.DataFrame([overall] + model_rows)
 
 
 # ------------------------------------------------------------------ GEE
@@ -188,8 +256,7 @@ def main():
     # (within language and condition), then take the arg-max again
     adj_cor = {}
     for k, v in D.items():
-        adj = v["lp"] - v["lp"].mean(0, keepdims=True)
-        adj_cor[k] = adj.argmax(1) == v["gold"]
+        adj_cor[k] = prior_corrected_correct(v["lp"], v["gold"])
 
     models = [m for m in PAPER_MODELS if (m, "D", "eng_Latn") in D]
     tt_models = [m for m in PAPER_TT_MODELS
@@ -220,6 +287,8 @@ def main():
             per_lang.append(dict(model=m, lang=l, tier=LANGS[l],
                                  acc_D=d_["pt"], D_lo=d_["lo"], D_hi=d_["hi"],
                                  acc_TT=t_["pt"], TT_lo=t_["lo"], TT_hi=t_["hi"],
+                                 near_chance_D=bool(d_["lo"] <= 25.0 <= d_["hi"]),
+                                 near_chance_TT=bool(t_["lo"] <= 25.0 <= t_["hi"]),
                                  diff=diff["pt"], diff_lo=diff["lo"], diff_hi=diff["hi"],
                                  adj_acc_D=adj_d["pt"], adj_acc_TT=adj_t["pt"],
                                  adj_diff=adj_diff["pt"], adj_diff_lo=adj_diff["lo"], adj_diff_hi=adj_diff["hi"],
@@ -257,6 +326,7 @@ def main():
             tier_rows.append(dict(model=m, tier=t, acc_D=d_["pt"], D_lo=d_["lo"], D_hi=d_["hi"],
                                   acc_TT=t_["pt"], TT_lo=t_["lo"], TT_hi=t_["hi"],
                                   delta=delta["pt"], delta_lo=delta["lo"], delta_hi=delta["hi"],
+                                  sig_ci95_excl0=bool(delta["lo"] > 0 or delta["hi"] < 0),
                                   adj_acc_D=adj_d["pt"], adj_acc_TT=adj_t["pt"],
                                   adj_delta=adj_delta["pt"], adj_delta_lo=adj_delta["lo"], adj_delta_hi=adj_delta["hi"],
                                   acc_EN=float(np.mean(en) * 100),
@@ -286,6 +356,7 @@ def main():
 
     # ---------------- direct profile of all paper models
     prof = []
+    direct_lang_rows = []
     for m in models:
         en = float(cor[(m, "D", "eng_Latn")].mean() * 100)
         row = dict(model=m, EN=en)
@@ -294,12 +365,60 @@ def main():
             s = bs.macro(d_vecs)
             row[f"D_{t}"] = s["pt"]; row[f"D_{t}_lo"] = s["lo"]; row[f"D_{t}_hi"] = s["hi"]
             row[f"deficit_{t}"] = en - s["pt"]
+        for l in LANGS:
+            if (m, "D", l) not in D:
+                continue
+            s = bs.single(cor[(m, "D", l)].astype(float))
+            direct_lang_rows.append(dict(
+                model=m, lang=l, tier=LANGS[l], acc_D=s["pt"], D_lo=s["lo"], D_hi=s["hi"],
+                near_chance_D=bool(s["lo"] <= 25.0 <= s["hi"]),
+                acc_EN=en, deficit=en - s["pt"]))
         preds = np.concatenate([D[(m, "D", l)]["lp"].argmax(1) for l in TIERS["L"]])
         counts = np.bincount(preds, minlength=4) / len(preds) * 100
         top = int(np.argmax(counts))
         row["top_pred_letter_L"] = LETTERS[top]; row["top_pred_share_L"] = float(counts[top])
         prof.append(row)
     prof_df = pd.DataFrame(prof)
+    direct_lang_df = pd.DataFrame(direct_lang_rows)
+
+    # ---------------- gold letter distribution (identical across parallel languages)
+    ref_key = next(((m, c, l) for m in models for c in ["D", "TT"] for l in ["eng_Latn"]
+                    if (m, c, l) in D), None)
+    if ref_key is not None:
+        gold = D[ref_key]["gold"]
+        counts = np.bincount(gold, minlength=4)
+        gold_df = pd.DataFrame([dict(letter=LETTERS[g], n=int(counts[g]),
+                                     share_pct=float(counts[g] / len(gold) * 100),
+                                     is_max=bool(counts[g] == counts.max()))
+                                for g in range(4)])
+    else:
+        gold_df = pd.DataFrame(columns=["letter", "n", "share_pct", "is_max"])
+
+    # ---------------- Moroccan Arabic dialect analysis
+    dia_rows = []
+    for m in models:
+        if (m, "D", "arb_Arab") not in D or (m, "D", "ary_Arab") not in D:
+            continue
+        darb, dary = cor[(m, "D", "arb_Arab")].astype(float), cor[(m, "D", "ary_Arab")].astype(float)
+        en_pt = float(cor[(m, "D", "eng_Latn")].mean() * 100) if (m, "D", "eng_Latn") in D else np.nan
+        gap = bs.summ(float(darb.mean() * 100 - dary.mean() * 100),
+                      bs.boot_acc(darb) - bs.boot_acc(dary))
+        row = dict(model=m, D_arb=float(darb.mean() * 100), D_ary=float(dary.mean() * 100),
+                   D_arb_minus_ary=gap["pt"], gap_lo=gap["lo"], gap_hi=gap["hi"],
+                   acc_EN=en_pt)
+        if (m, "TT", "arb_Arab") in D and (m, "TT", "ary_Arab") in D:
+            tarb = cor[(m, "TT", "arb_Arab")].astype(float)
+            tary = cor[(m, "TT", "ary_Arab")].astype(float)
+            tgap = bs.summ(float(tarb.mean() * 100 - tary.mean() * 100),
+                           bs.boot_acc(tarb) - bs.boot_acc(tary))
+            row.update(TT_arb=float(tarb.mean() * 100), TT_ary=float(tary.mean() * 100),
+                       TT_arb_minus_ary=tgap["pt"], TT_gap_lo=tgap["lo"], TT_gap_hi=tgap["hi"],
+                       translation_loss_arb=en_pt - float(tarb.mean() * 100),
+                       translation_loss_ary=en_pt - float(tary.mean() * 100))
+        dia_rows.append(row)
+    dia_df = pd.DataFrame(dia_rows)
+    if len(dia_df):
+        dia_df["is_best_ary_D"] = dia_df["D_ary"] == dia_df["D_ary"].max()
 
     # ---------------- benefit decomposition: Delta = reading deficit - translation loss
     dec_rows = []
@@ -337,6 +456,7 @@ def main():
 
     # ---------------- scored tokens per item (from batch logs) and ratio to English
     tok_rows = []
+    cost_lang_rows = []
     for m in models:
         en_tok = D[(m, "D", "eng_Latn")]["tok"]
         for l in LANGS:
@@ -345,7 +465,71 @@ def main():
                     tk = D[(m, c, l)]["tok"]
                     tok_rows.append(dict(model=m, cond=c, lang=l, tokens_per_item=tk,
                                          ratio_vs_EN=(tk / en_tok) if en_tok else np.nan))
+        for l in LANGS:
+            if (m, "D", l) not in D:
+                continue
+            tD = D[(m, "D", l)]["tok"]
+            row = dict(model=m, lang=l, tier=LANGS[l], tok_D=tD,
+                       ratio_D_vs_EN=(tD / en_tok) if en_tok else np.nan)
+            if (m, "TT", l) in D:
+                tT = D[(m, "TT", l)]["tok"]
+                row.update(tok_TT=tT, tokens_saved_TT_vs_D=tD - tT,
+                           alwaysTT_cheaper_if_c_lt=tD - tT,
+                           ratio_TT_vs_EN=(tT / en_tok) if en_tok else np.nan)
+            cost_lang_rows.append(row)
+        if all((m, "D", l) in D for l in NON_EN):
+            row = dict(model=m, lang="__macro__", tier="ALL",
+                       tok_D=float(np.mean([D[(m, "D", l)]["tok"] for l in NON_EN])),
+                       ratio_D_vs_EN=float(np.mean([D[(m, "D", l)]["tok"] / en_tok for l in NON_EN]))
+                       if en_tok else np.nan)
+            if all((m, "TT", l) in D for l in NON_EN):
+                tT = np.array([D[(m, "TT", l)]["tok"] for l in NON_EN])
+                row.update(tok_TT=float(np.mean(tT)),
+                           tokens_saved_TT_vs_D=row["tok_D"] - float(np.mean(tT)),
+                           alwaysTT_cheaper_if_c_lt=row["tok_D"] - float(np.mean(tT)),
+                           ratio_TT_vs_EN=float(np.mean(tT / en_tok)) if en_tok else np.nan)
+            cost_lang_rows.append(row)
     tok_df = pd.DataFrame(tok_rows)
+    cost_lang_df = pd.DataFrame(cost_lang_rows)
+
+    # ---------------- runtime / throughput logs and tie diagnostics
+    rt_rows = []
+    for m in models:
+        for c in ["D", "TT"]:
+            for l in LANGS:
+                if (m, c, l) not in D:
+                    continue
+                tok_i, ms_i = D[(m, c, l)]["tok"], D[(m, c, l)]["msitem"]
+                rt_rows.append(dict(model=m, cond=c, lang=l, tokens_per_item=tok_i,
+                                    ms_per_item=ms_i,
+                                    tok_per_sec=(tok_i / (ms_i / 1000.0))
+                                    if (np.isfinite(ms_i) and ms_i > 0) else np.nan))
+    rt_df = pd.DataFrame(rt_rows)
+    rt_sum_rows = []
+    if len(rt_df):
+        for (m, c), g in rt_df.dropna(subset=["tok_per_sec"]).groupby(["model", "cond"]):
+            rt_sum_rows.append(dict(model=m, cond=c, n_runs=len(g),
+                                    tps_min=float(g["tok_per_sec"].min()),
+                                    tps_max=float(g["tok_per_sec"].max()),
+                                    tps_max_over_min=float(g["tok_per_sec"].max() / g["tok_per_sec"].min())
+                                    if g["tok_per_sec"].min() > 0 else np.nan))
+    rt_sum_df = pd.DataFrame(rt_sum_rows)
+    tie_df = tie_diagnostics(D, models)
+
+    nllb_rows = []
+    tt_dir = CACHE / "tt"
+    if tt_dir.exists():
+        for p in sorted(tt_dir.glob("*.time.json")):
+            try:
+                t = json.load(open(p, encoding="utf-8"))
+            except Exception:
+                continue
+            lang = p.name[:-len(".time.json")]
+            n = t.get("n", 0)
+            sec = t.get("sec", np.nan)
+            nllb_rows.append(dict(lang=lang, sec=sec, n=n,
+                                  ms_per_item=(1000.0 * sec / n) if n else np.nan))
+    nllb_df = pd.DataFrame(nllb_rows)
 
     # ---------------- predicted-letter distribution (letter-bias diagnostic)
     ld_rows = []
@@ -375,6 +559,15 @@ def main():
     split_df.to_csv(OUT / "split_half_spearman.csv", index=False)
     tok_df.to_csv(OUT / "tokens_per_item.csv", index=False)
     ld_df.to_csv(OUT / "letter_prediction_distribution.csv", index=False)
+    direct_lang_df.to_csv(OUT / "direct_per_language.csv", index=False)
+    gold_df.to_csv(OUT / "gold_letter_distribution.csv", index=False)
+    dia_df.to_csv(OUT / "dialect_moroccan_arabic.csv", index=False)
+    cost_lang_df.to_csv(OUT / "cost_by_language.csv", index=False)
+    rt_df.to_csv(OUT / "runtime_logs.csv", index=False)
+    rt_sum_df.to_csv(OUT / "runtime_throughput_summary.csv", index=False)
+    tie_df.to_csv(OUT / "tie_diagnostics.csv", index=False)
+    if len(nllb_df):
+        nllb_df.to_csv(OUT / "nllb_timing_recorded.csv", index=False)
 
     pd.set_option("display.width", 220)
     print(f"data: {N} items, {P} passages, models with D: {models}, TT models: {tt_models}\n")
@@ -399,6 +592,17 @@ def main():
     print("passage split-half check:", split_df.round(3).to_dict("records"))
     print("\n=== predicted-letter distribution by tier ===")
     print(ld_df.round(1).to_string(index=False))
+    print("\n=== top-2 ties (first-letter vs later-letter rule) ===")
+    print(tie_df.round(3).to_string(index=False))
+    if len(dia_df):
+        print("\n=== Moroccan Arabic dialect gap ===")
+        print(dia_df.round(2).to_string(index=False))
+    if len(rt_sum_df):
+        print("\n=== logged runtime throughput (per model/condition) ===")
+        print(rt_sum_df.round(2).to_string(index=False))
+    if len(nllb_df):
+        print("\n=== recorded aggregate NLLB translation times (not used in cost results) ===")
+        print(nllb_df.round(1).to_string(index=False))
     print("\nwrote CSVs and gee_summary.txt to", OUT)
 
 
