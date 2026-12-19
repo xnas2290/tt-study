@@ -226,5 +226,4 @@ PROJ_ROOT=/tmp/synth python synth_test.py
 
 ## License
 
-No license has been specified for this repository. Please contact the author before
-reusing the code or results.
+This project is open source and released under the [MIT License](LICENSE).
