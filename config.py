@@ -9,8 +9,9 @@ OUT = ROOT / "out"
 for p in (CACHE, RESULTS, OUT):
     p.mkdir(parents=True, exist_ok=True)
 
-# Language -> resource tier. Tier labels are YOUR design choice: justify them with a
-# model-independent source (e.g. NLLB/Joshi et al. resource classes), never from results.
+# Language -> resource tier. This is our own a-priori assignment, fixed before any run
+# (not an external classification). Bengali is low by design but behaves like Hindi;
+# stats.py reports the sensitivity analysis that moves it to the mid tier.
 LANGS = {
     "eng_Latn": "ref",
     "fra_Latn": "high", "zho_Hans": "high", "rus_Cyrl": "high",
@@ -18,6 +19,17 @@ LANGS = {
     "ary_Arab": "low", "swh_Latn": "low", "yor_Latn": "low", "amh_Ethi": "low", "ben_Beng": "low",
 }
 NON_EN = [l for l in LANGS if l != "eng_Latn"]
+TIERS = {
+    "H": [l for l in NON_EN if LANGS[l] == "high"],
+    "M": [l for l in NON_EN if LANGS[l] == "mid"],
+    "L": [l for l in NON_EN if LANGS[l] == "low"],
+    "ALL": list(NON_EN),
+}
+# Models reported in the paper. TT (translate-test) was run for the two Qwen3 models
+# below 8B; the other three are direct-only references. llama3.1-8b-4bit is an optional
+# overlap model with prior work and is not part of the paper's tables.
+PAPER_TT_MODELS = ["qwen3-1.7b", "qwen3-4b"]
+PAPER_MODELS = ["qwen3-1.7b", "qwen3-4b", "qwen3-8b-4bit", "llama3.2-3b", "gemma3-4b"]
 FACTORIAL_LANGS = ["fra_Latn", "arb_Arab", "ary_Arab", "swh_Latn"]  # instruction-language factorial
 RT_PIVOT = "fra_Latn"  # round-trip control: eng -> pivot -> eng (pure NLLB noise floor)
 

@@ -1,145 +1,485 @@
-"""Router ablation: translate only when the direct-pass margin (top1 - top2 log-prob) is below tau.
+"""Router ablation and cost model (paper: Sec. III-E, III-F, IV-E).
 
-tau is chosen leave-one-language-out (LOLO) by maximising  acc - LAM * translation_rate  on the
-other languages. Baselines: always-D, always-TT, random at the same rate, oracle, language-level router.
-NOTE: the direct pass is always paid, so the router only saves *translation* (and TT scoring) cost.
-  python route.py --lam 0.05
+Protocol (matches the paper):
+  * Margin router: translate item iff direct-pass margin m = l_(1) - l_(2) < tau.
+    The threshold is chosen PASSAGE-DISJOINTLY: passages are split into K=5 folds
+    (seed 2026; all translations of a passage share a fold). For held-out language l
+    and fold f, tau maximises pooled accuracy - lam * translation rate over the other
+    ten languages and the other four folds, and is applied to fold-f items of l.
+    Candidate thresholds are a 2001-point quantile grid of pooled unlabelled margins;
+    only calibration cells' answer keys enter the objective (label-disjoint, but
+    transductive in the margin distribution).
+  * Nested bootstrap: the cluster bootstrap resamples passages and re-selects tau in
+    every replicate (fold assignment fixed), so intervals include calibration variance.
+  * Baselines: always-D, always-TT, random routing at the same per-language rates
+    (closed-form expectation), low-tier static policy, language router (LOLO, 10
+    calibration points), best static language policy (label-informed) and oracle.
+  * Cost: hardware-neutral proxies only (no seconds). Padded LLM input tokens per item
+    from the batch logs, NLLB workload in unique passages and question-option blocks
+    (one per item), and the break-even NLLB cost per item.
+
+Usage:
+  python route.py                 # lambda sweep, default lam0 = 0.05
+  python route.py --lam 0.05 --folds 5
 """
-import argparse, json
+import argparse
 import numpy as np
 import pandas as pd
-from sklearn.metrics import roc_auc_score
-from config import RESULTS, OUT, CACHE, NON_EN, LANGS
-from common import load_results
+from scipy.stats import rankdata
+
+from config import OUT, TIERS, NON_EN, LANGS, PAPER_TT_MODELS, MODELS
+from common import load_panel
+
+K_FOLDS = 5
+FOLD_SEED = 2026
+LAMBDAS = [0.0, 0.02, 0.05, 0.10, 0.20]
+LAM0 = 0.05
+B = 2000                       # passage-cluster bootstrap replicates (paper: 2,000)
+GRID_Q = 2001                  # quantile grid for candidate thresholds
+N_PARTITIONS = 20              # random fold partitions for sensitivity
+SEED = 12345                   # bootstrap RNG seed
+MIN_PASSAGE_RATE_NOTE = "passage rate = share of the 488 passages with >=1 routed item"
 
 
-def pairs(df, model):
-    d = df[(df.model == model) & (df.cond == "D") & (df.lang != "eng_Latn")]
-    t = df[(df.model == model) & (df.cond == "TT")][["lang", "id", "correct"]]
-    m = d.merge(t, on=["lang", "id"], suffixes=("_D", "_TT"))
-    assert len(m) > 0, f"no paired D/TT rows for {model}"
-    return m
+# ------------------------------------------------------------------ helpers
+def margin(lp):
+    """Direct-pass margin: top-1 minus top-2 log-probability."""
+    s = np.sort(lp, axis=1)
+    return s[:, -1] - s[:, -2]
 
 
-def pick_k(margin, cD, cT, lam):
-    """Best number k of lowest-margin items to translate (ties handled). Returns tau."""
-    o = np.argsort(margin, kind="stable")
-    mg, gain = margin[o], (cT - cD)[o].astype(float)
-    n = len(mg)
-    ks = np.r_[0, np.nonzero(mg[1:] > mg[:-1])[0] + 1, n]  # valid cut points
-    obj = (np.r_[0, np.cumsum(gain)][ks] - lam * ks) / n
-    k = ks[int(np.argmax(obj))]
+def auroc(score, label):
+    """P(score of a correct item > score of an incorrect item)."""
+    label = label.astype(bool)
+    if label.all() or (~label).all():
+        return np.nan
+    r = rankdata(score)
+    n1, n0 = label.sum(), (~label).sum()
+    return (r[label].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)
+
+
+def make_folds(P, K, seed):
+    """Assign each passage to one of K folds; all items of a passage share it."""
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(P)
+    fold = np.empty(P, int)
+    fold[perm] = np.arange(P) % K
+    return fold
+
+
+class Passages:
+    """Passage-level aggregation helpers."""
+    def __init__(self, pidx):
+        self.pidx = pidx
+        self.P = int(pidx.max() + 1)
+        self.n_p = np.bincount(pidx, minlength=self.P).astype(float)
+
+    def psum(self, v):
+        v = np.asarray(v, float)
+        if v.ndim == 1:
+            return np.bincount(self.pidx, weights=v, minlength=self.P)
+        return np.stack([np.bincount(self.pidx, weights=v[:, j], minlength=self.P)
+                         for j in range(v.shape[1])], 1)
+
+
+class PassageBootstrap:
+    """Cluster bootstrap on passages with one resample shared by all comparisons."""
+    def __init__(self, pidx, B=B, seed=SEED):
+        self.pidx = pidx
+        self.P = int(pidx.max() + 1)
+        rng = np.random.default_rng(seed)
+        self.W = rng.multinomial(self.P, np.ones(self.P) / self.P, size=B).astype(np.float64)
+        self.n_p = np.bincount(pidx, minlength=self.P).astype(float)
+        self.nW = self.W @ self.n_p
+
+    def boot_acc(self, v):
+        """Bootstrap accuracy (%) of an item-level vector."""
+        ps = np.bincount(self.pidx, weights=np.asarray(v, float), minlength=self.P)
+        return (self.W @ ps) / self.nW * 100.0
+
+    def macro_boot(self, vecs):
+        """Bootstrap macro accuracy (%): mean over languages of per-language accuracy."""
+        return np.mean([self.boot_acc(v) for v in vecs.values()], axis=0)
+
+    @staticmethod
+    def summarize(pt, bs):
+        lo, hi = np.percentile(bs, [2.5, 97.5])
+        return dict(pt=float(pt), lo=float(lo), hi=float(hi))
+
+    def macro(self, vecs):
+        pt = np.mean([np.mean(v) * 100 for v in vecs.values()])
+        return self.summarize(pt, self.macro_boot(vecs))
+
+
+def choose_tau(m, cD, cT, lam):
+    """Exact item-level threshold (used only for the plain-LOLO reference baseline)."""
+    n = len(m)
+    o = np.argsort(m, kind="stable")
+    ms = m[o]
+    gain = cT[o].astype(float) - cD[o].astype(float)
+    obj = np.concatenate([[0.0], np.cumsum(gain)]) / n - lam * np.arange(n + 1) / n
+    valid = np.ones(n + 1, bool)
+    valid[1:-1] = ms[1:] != ms[:-1]
+    obj[~valid] = -np.inf
+    k = int(np.argmax(obj))
+    return np.inf if k == n else ms[k]
+
+
+def choose_theta(s, aD, aT, lam):
+    """Language-level threshold: translate whole language iff mean margin < theta (LOLO)."""
+    o = np.argsort(s)
+    gain = (aT - aD)[o]
+    obj = np.concatenate([[0.0], np.cumsum(gain)]) / len(s) - lam * np.arange(len(s) + 1) / len(s)
+    k = int(np.argmax(obj))
+    so = s[o]
     if k == 0:
         return -np.inf
-    if k == n:
+    if k == len(s):
         return np.inf
-    return 0.5 * (mg[k - 1] + mg[k])
+    return 0.5 * (so[k - 1] + so[k])
 
 
-def pick_lang_threshold(feat, accD, accT, lam):
-    """Language-level router: translate whole language iff feat (mean max-prob of direct pass) < c."""
-    langs = list(feat)
-    vals = sorted(set(feat.values()))
-    cands = [-np.inf] + [(a + b) / 2 for a, b in zip(vals[:-1], vals[1:])] + [np.inf]
-    best, best_c = -1e9, np.inf
-    for c in cands:
-        tr = np.array([feat[l] < c for l in langs])
-        acc = np.mean([accT[l] if t else accD[l] for l, t in zip(langs, tr)])
-        obj = acc - lam * tr.mean()
-        if obj > best + 1e-12:
-            best, best_c = obj, c
-    return best_c
+# ------------------------------------------------------------------ passage-disjoint router
+def router_cv(m, D, cor, pas, W, fold, K, lams, quantile_grid, chunk=200):
+    """Router evaluation for passage multiplicities W (R x P); R=1 gives the point estimate.
+
+    K=1 is leave-one-language-out (drop held-out language only).
+    K=5 drops held-out language AND held-out fold (passage-disjoint).
+    Returns dict lam -> arrays over replicates, plus the grid.
+    """
+    L = len(NON_EN)
+    marg = {l: margin(D[(m, "D", l)]["lp"]) for l in NON_EN}
+    cD = {l: cor[(m, "D", l)].astype(float) for l in NON_EN}
+    cT = {l: cor[(m, "TT", l)].astype(float) for l in NON_EN}
+    allm = np.concatenate([marg[l] for l in NON_EN])
+    grid = np.unique(np.concatenate([[-np.inf], quantile_grid(allm), [np.inf]]))
+    G = len(grid)
+
+    # Passage-level, language-level tables: PA_c[l][p, g], PA_r[l][p, g]
+    PAc = np.zeros((L, pas.P, G), np.float64)
+    PAr = np.zeros((L, pas.P, G), np.float64)
+    for li, l in enumerate(NON_EN):
+        trans = marg[l][:, None] < grid[None, :]                     # (N, G)
+        PAc[li] = pas.psum(np.where(trans, cT[l][:, None], cD[l][:, None]))
+        PAr[li] = pas.psum(trans.astype(float))
+    PCD = np.stack([pas.psum(cD[l]) for l in NON_EN])                 # (L, P)
+    PCT = np.stack([pas.psum(cT[l]) for l in NON_EN])
+    Rtot = W.shape[0]
+    store = {lam: {k: [] for k in ("acc_l", "rate_l", "rand_l", "tau")} for lam in lams}
+    aDs, aTs = [], []
+
+    for s in range(0, Rtot, chunk):
+        Wc = W[s:s + chunk]
+        Rc = Wc.shape[0]
+        Sc = np.zeros((Rc, L, K, G)); Sr = np.zeros((Rc, L, K, G)); Nf = np.zeros((Rc, K))
+        for f in range(K):
+            pm = fold == f
+            Wf = Wc[:, pm]
+            Nf[:, f] = Wf @ pas.n_p[pm]
+            Sc[:, :, f, :] = np.einsum("rp,lpg->rlg", Wf, PAc[:, pm, :])
+            Sr[:, :, f, :] = np.einsum("rp,lpg->rlg", Wf, PAr[:, pm, :])
+        Ntot = Nf.sum(1)
+        Tc, Tr = Sc.sum((1, 2)), Sr.sum((1, 2))                      # (Rc, G)
+        Rc_, Rr_ = Sc.sum(2), Sr.sum(2)                              # (Rc, L, G)
+        Cc, Cr = Sc.sum(1), Sr.sum(1)                                # (Rc, K, G)
+        nW = Wc @ pas.n_p                                            # (Rc,)
+        aD = (Wc @ PCD.T) / nW[:, None]                              # (Rc, L)
+        aT = (Wc @ PCT.T) / nW[:, None]
+        aDs.append(aD); aTs.append(aT)
+        for lam in lams:
+            if K == 1:                                               # LOLO: drop language only
+                calc = Tc[:, None, None, :] - Rc_[:, :, None, :]
+                calr = Tr[:, None, None, :] - Rr_[:, :, None, :]
+                ncal = np.broadcast_to((L - 1) * Ntot[:, None], (Rc, K))
+            else:                                                    # drop language AND fold
+                calc = Tc[:, None, None, :] - Rc_[:, :, None, :] - Cc[:, None, :, :] + Sc
+                calr = Tr[:, None, None, :] - Rr_[:, :, None, :] - Cr[:, None, :, :] + Sr
+                ncal = (L - 1) * (Ntot[:, None] - Nf)                # (Rc, K)
+            obj = (calc - lam * calr) / ncal[:, None, :, None]
+            gstar = obj.argmax(3)                                    # first max = smallest tau
+            selc = np.take_along_axis(Sc, gstar[..., None], 3)[..., 0]   # (Rc, L, K)
+            selr = np.take_along_axis(Sr, gstar[..., None], 3)[..., 0]
+            acc_l = selc.sum(2) / nW[:, None]
+            rate_l = selr.sum(2) / nW[:, None]
+            rand_l = (1 - rate_l) * aD + rate_l * aT
+            store[lam]["acc_l"].append(acc_l); store[lam]["rate_l"].append(rate_l)
+            store[lam]["rand_l"].append(rand_l); store[lam]["tau"].append(grid[gstar])
+
+    out = {}
+    for lam in lams:
+        out[lam] = {k: np.concatenate(v, 0) for k, v in store[lam].items()}
+        out[lam]["aD"] = np.concatenate(aDs, 0)
+        out[lam]["aT"] = np.concatenate(aTs, 0)
+    return out, grid, marg
 
 
-def route_eval(m, lam=0.05, n_rand=50, seed=0):
-    rng = np.random.default_rng(seed)
-    langs = sorted(m.lang.unique())
-    accD = {l: m[m.lang == l].correct_D.mean() for l in langs}
-    accT = {l: m[m.lang == l].correct_TT.mean() for l in langs}
-    feat = {l: m[m.lang == l].maxp.mean() for l in langs}
-    rows, diag = [], []
-    for L in langs:
-        tr, te = m[m.lang != L], m[m.lang == L]
-        tau = pick_k(tr.margin.values, tr.correct_D.values, tr.correct_TT.values, lam)
-        go = te.margin.values < tau
-        cD, cT = te.correct_D.values, te.correct_TT.values
-        acc_r, rate_r = np.where(go, cT, cD).mean(), go.mean()
-        rnd = np.mean([np.where(rng.random(len(te)) < rate_r, cT, cD).mean() for _ in range(n_rand)])
-        others = [l for l in langs if l != L]
-        c = pick_lang_threshold({l: feat[l] for l in others}, {l: accD[l] for l in others},
-                                {l: accT[l] for l in others}, lam)
-        lang_tr = feat[L] < c
-        rows += [
-            dict(lang=L, method="always_D", acc=cD.mean(), rate=0.0),
-            dict(lang=L, method="always_TT", acc=cT.mean(), rate=1.0),
-            dict(lang=L, method="router_margin", acc=acc_r, rate=rate_r),
-            dict(lang=L, method="random_same_rate", acc=rnd, rate=rate_r),
-            dict(lang=L, method="router_language", acc=accT[L] if lang_tr else accD[L], rate=float(lang_tr)),
-            dict(lang=L, method="oracle", acc=np.maximum(cD, cT).mean(), rate=((cD == 0) & (cT == 1)).mean()),
-        ]
-        try:  # does the margin say anything about D being right? (expected ~0.5 near chance)
-            auc = roc_auc_score(cD, te.margin.values)
-        except ValueError:
-            auc = np.nan
-        diag.append(dict(lang=L, tier=LANGS[L], acc_D=accD[L], acc_TT=accT[L], auroc_margin_vs_Dcorrect=auc,
-                         tau=tau))
-    return pd.DataFrame(rows), pd.DataFrame(diag)
+def pd_routed(marg, tau_lk, fold, pidx):
+    """Per-language item-level decisions of the passage-disjoint router."""
+    return {l: marg[l] < tau_lk[li][fold[pidx]] for li, l in enumerate(NON_EN)}
 
 
-def add_cost(res, model, lat):
-    """Latency per item (ms): direct pass always paid; translated items pay translation + TT scoring."""
-    def t(path):
-        return json.load(open(path)) if path.exists() else None
-    out = []
-    for r in res.itertuples():
-        tD = lat.get((model, "D", r.lang)); tT = lat.get((model, "TT", r.lang))
-        trn = t(CACHE / "tt" / f"{r.lang}.time.json")
-        if tD is None or tT is None or trn is None:
-            out.append(np.nan); continue
-        mt = trn["sec"] / trn["n"] * 1000
-        if r.method == "always_TT":
-            out.append(mt + tT)
-        elif r.method == "always_D":
-            out.append(tD)
-        else:
-            out.append(tD + r.rate * (mt + tT))
-    res = res.copy(); res["ms_per_item"] = out
-    return res
-
-
-def latency_table():
-    lat = {}
-    for p in RESULTS.glob("*/*/*.time.jsonl"):
-        rows = [json.loads(l) for l in open(p)]
-        n, sec = sum(r["n"] for r in rows), sum(r["sec"] for r in rows)
-        lat[(p.parent.parent.name, p.parent.name, p.name.replace(".time.jsonl", ""))] = sec / n * 1000
-    return lat
-
-
+# ------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lam", type=float, default=0.05)
+    ap.add_argument("--lam", type=float, default=LAM0, help="cost weight for reported tables")
+    ap.add_argument("--folds", type=int, default=K_FOLDS)
     a = ap.parse_args()
-    df = load_results()
-    lat = latency_table()
-    allres, alldiag = [], []
-    for model in sorted(df.model.unique()):
-        try:
-            m = pairs(df, model)
-        except AssertionError as e:
-            print("skip", e); continue
-        res, diag = route_eval(m, a.lam)
-        res = add_cost(res, model, lat)
-        res.insert(0, "model", model); diag.insert(0, "model", model)
-        allres.append(res); alldiag.append(diag)
-    res, diag = pd.concat(allres), pd.concat(alldiag)
-    res["tier"] = res.lang.map(LANGS)
-    res.to_csv(OUT / f"router_by_lang_lam{a.lam}.csv", index=False)
-    diag.to_csv(OUT / "margin_diagnostics.csv", index=False)
-    summ = res.groupby(["model", "method"])[["acc", "rate", "ms_per_item"]].mean().round(4)
-    summ_t = res.groupby(["model", "tier", "method"])[["acc", "rate"]].mean().round(4)
-    summ.to_csv(OUT / f"router_summary_lam{a.lam}.csv"); summ_t.to_csv(OUT / f"router_by_tier_lam{a.lam}.csv")
-    print(summ.to_string()); print(); print(diag.round(3).to_string(index=False))
+    lam0 = a.lam
+
+    ids, pidx, D = load_panel(conds=("D", "TT"))
+    pas = Passages(pidx)
+    N, P = len(ids), pas.P
+    cor = {k: (v["lp"].argmax(1) == v["gold"]) for k, v in D.items()}
+    rng = np.random.default_rng(SEED)
+    W = rng.multinomial(P, np.ones(P) / P, size=B).astype(np.float64)
+    W1 = np.ones((1, P))
+    bs = PassageBootstrap(pidx)
+    qgrid = lambda x: np.quantile(x, np.linspace(0, 1, GRID_Q))
+
+    summary_rows, lang_rows, diag_rows, fold_rows, work_rows, cost_rows = [], [], [], [], [], []
+    compare_rows, sweep_rows = [], []
+
+    for m in PAPER_TT_MODELS:
+        if (m, "D", NON_EN[0]) not in D or (m, "TT", NON_EN[0]) not in D:
+            print("skip", m, "(needs D and TT for all languages)")
+            continue
+        marg = {l: margin(D[(m, "D", l)]["lp"]) for l in NON_EN}
+        cD = {l: cor[(m, "D", l)] for l in NON_EN}
+        cT = {l: cor[(m, "TT", l)] for l in NON_EN}
+        s_lang = {l: float(marg[l].mean()) for l in NON_EN}
+        aD_lang = {l: float(cD[l].mean()) for l in NON_EN}
+        aT_lang = {l: float(cT[l].mean()) for l in NON_EN}
+        tD = np.array([D[(m, "D", l)]["tok"] for l in NON_EN])
+        tT = np.array([D[(m, "TT", l)]["tok"] for l in NON_EN])
+        tokD, tokT = float(tD.mean()), float(tT.mean())
+        if not np.isfinite(tokD) or not np.isfinite(tokT):
+            tokD = tokT = np.nan
+
+        # ---------------- passage-disjoint router: point estimates (all lambdas) + nested bootstrap (lam0)
+        fold = make_folds(P, a.folds, FOLD_SEED)
+        pt, _, _ = router_cv(m, D, cor, pas, W1, fold, a.folds, LAMBDAS, qgrid)
+        bs_pd, _, _ = router_cv(m, D, cor, pas, W, fold, a.folds, [lam0], qgrid)
+        b = bs_pd[lam0]
+        p0 = pt[lam0]
+        tau_pt = p0["tau"][0]                                       # (L, K)
+
+        # ---------------- plain LOLO baselines (for the comparison reported in the paper)
+        taus_exact, routed_exact = {}, {}
+        for h in NON_EN:
+            tr = [l for l in NON_EN if l != h]
+            tau = choose_tau(np.concatenate([marg[l] for l in tr]),
+                             np.concatenate([cD[l] for l in tr]),
+                             np.concatenate([cT[l] for l in tr]), lam0)
+            taus_exact[h] = float(tau)
+            routed_exact[h] = marg[h] < tau
+        vec_exact = {l: np.where(routed_exact[l], cT[l], cD[l]).astype(float) for l in NON_EN}
+        acc_ex = bs.macro(vec_exact)
+        rate_ex = float(np.mean([routed_exact[l].mean() for l in NON_EN]) * 100)
+        compare_rows.append(dict(model=m, protocol="lolo_exact", lam=lam0,
+                                 acc=acc_ex["pt"], acc_lo=acc_ex["lo"], acc_hi=acc_ex["hi"],
+                                 rate=rate_ex))
+        fold1 = np.zeros(P, int)
+        pt_lolo, _, _ = router_cv(m, D, cor, pas, W1, fold1, 1, [lam0], qgrid)
+        bs_lolo, _, _ = router_cv(m, D, cor, pas, W, fold1, 1, [lam0], qgrid)
+        compare_rows.append(dict(model=m, protocol="lolo_grid_nested", lam=lam0,
+                                 acc=float(bs_lolo[lam0]["acc_l"].mean(1).mean() * 100),
+                                 acc_lo=float(np.percentile(bs_lolo[lam0]["acc_l"].mean(1) * 100, 2.5)),
+                                 acc_hi=float(np.percentile(bs_lolo[lam0]["acc_l"].mean(1) * 100, 97.5)),
+                                 rate=float(pt_lolo[lam0]["rate_l"][0].mean() * 100)))
+        compare_rows.append(dict(model=m, protocol=f"passage_disjoint_K{a.folds}", lam=lam0,
+                                 acc=float(b["acc_l"].mean(1).mean() * 100),
+                                 acc_lo=float(np.percentile(b["acc_l"].mean(1) * 100, 2.5)),
+                                 acc_hi=float(np.percentile(b["acc_l"].mean(1) * 100, 97.5)),
+                                 rate=float(p0["rate_l"][0].mean() * 100)))
+
+        # ---------------- point estimates per lambda -> summary + per-language tables
+        for lam in LAMBDAS:
+            p_ = pt[lam]
+            per_lang_acc = p_["acc_l"][0] * 100
+            per_lang_rate = p_["rate_l"][0] * 100
+            per_lang_rand = p_["rand_l"][0] * 100
+            sweep_rows.append(dict(model=m, lam=lam, method="margin_pd",
+                                   acc=float(per_lang_acc.mean()), rate=float(per_lang_rate.mean()),
+                                   n_lang_translated=np.nan))
+            if lam == lam0:
+                for i, l in enumerate(NON_EN):
+                    lang_rows.append(dict(model=m, lang=l, tier=LANGS[l], lam=lam,
+                                          acc_D=aD_lang[l] * 100, acc_TT=aT_lang[l] * 100,
+                                          acc_random=per_lang_rand[i],
+                                          acc_margin_pd=per_lang_acc[i], rate_margin_pd=per_lang_rate[i],
+                                          acc_language_lolo=np.nan, rate_language_lolo=np.nan,
+                                          acc_oracle=float(np.maximum(cD[l], cT[l]).mean() * 100),
+                                          rate_oracle=float((cT[l] & ~cD[l]).mean() * 100)))
+        # nested summary for lam0 (passage-disjoint)
+        acc_b = b["acc_l"].mean(1) * 100
+        vsTT_b = (b["acc_l"] - b["aT"]).mean(1) * 100
+        vsD_b = (b["acc_l"] - b["aD"]).mean(1) * 100
+        vsR_b = (b["acc_l"] - b["rand_l"]).mean(1) * 100
+        pt_acc = float(p0["acc_l"][0].mean() * 100)
+        pt_vsTT = float((p0["acc_l"][0] - p0["aT"][0]).mean() * 100)
+        pt_vsD = float((p0["acc_l"][0] - p0["aD"][0]).mean() * 100)
+        pt_vsR = float((p0["acc_l"][0] - p0["rand_l"][0]).mean() * 100)
+        pd_tier = {}
+        for t in ["H", "M", "L"]:
+            idx = [NON_EN.index(l) for l in TIERS[t]]
+            pd_tier[t] = dict(acc=float(p0["acc_l"][0][idx].mean() * 100),
+                              rate=float(p0["rate_l"][0][idx].mean() * 100),
+                              D=float(p0["aD"][0][idx].mean() * 100),
+                              TT=float(p0["aT"][0][idx].mean() * 100))
+        rates_l = p0["rate_l"][0]
+
+        def add_summary(method, acc, lo, hi, rate, tok_item=np.nan):
+            summary_rows.append(dict(model=m, lam=lam0, method=method, acc=acc, acc_lo=lo, acc_hi=hi,
+                                     rate=rate, tokens_per_item=tok_item))
+
+        add_summary("always_D", float(np.mean(list(aD_lang.values())) * 100), np.nan, np.nan, 0.0, tokD)
+        add_summary("always_TT", float(np.mean(list(aT_lang.values())) * 100), np.nan, np.nan, 100.0, tokT)
+        rnd_pt = float(p0["rand_l"][0].mean() * 100)
+        add_summary("random_same_rate", rnd_pt, np.nan, np.nan, float(rates_l.mean() * 100),
+                    tokD + float(rates_l.mean()) * tokT if np.isfinite(tokD) else np.nan)
+        add_summary("margin_pd", pt_acc, float(np.percentile(acc_b, 2.5)), float(np.percentile(acc_b, 97.5)),
+                    float(rates_l.mean() * 100), float((tD + rates_l * tT).mean()) if np.isfinite(tokD) else np.nan)
+        add_summary("margin_pd_vs_TT", pt_vsTT, float(np.percentile(vsTT_b, 2.5)), float(np.percentile(vsTT_b, 97.5)), np.nan)
+        add_summary("margin_pd_vs_D", pt_vsD, float(np.percentile(vsD_b, 2.5)), float(np.percentile(vsD_b, 97.5)), np.nan)
+        add_summary("margin_pd_vs_rand", pt_vsR, float(np.percentile(vsR_b, 2.5)), float(np.percentile(vsR_b, 97.5)), np.nan)
+        for t in ["H", "M", "L"]:
+            add_summary(f"margin_pd_tier_{t}", pd_tier[t]["acc"], np.nan, np.nan, pd_tier[t]["rate"])
+
+        # ---------------- language router LOLO (10 calibration points; not passage-disjoint)
+        lang_router = {}
+        for lam in LAMBDAS:
+            tr_lang, thetas = {}, {}
+            for h in NON_EN:
+                tr = [l for l in NON_EN if l != h]
+                s = np.array([s_lang[l] for l in tr]); aD = np.array([aD_lang[l] for l in tr])
+                aT = np.array([aT_lang[l] for l in tr])
+                th = choose_theta(s, aD, aT, lam)
+                thetas[h] = float(th)
+                tr_lang[h] = np.full(N, s_lang[h] < th)
+            lang_router[lam] = (tr_lang, thetas)
+            sweep_rows.append(dict(model=m, lam=lam, method="language_lolo",
+                                   acc=float(np.mean([np.where(tr_lang[l], cT[l], cD[l]).mean() for l in NON_EN]) * 100),
+                                   rate=float(np.mean([tr_lang[l][0] for l in NON_EN]) * 100),
+                                   n_lang_translated=int(sum(tr_lang[l][0] for l in NON_EN))))
+            if lam == lam0:
+                vec = {l: np.where(tr_lang[l], cT[l], cD[l]).astype(np.float64) for l in NON_EN}
+                sm = bs.macro(vec)
+                rate = float(np.mean([tr_lang[l][0] for l in NON_EN]) * 100)
+                trl = [l for l in NON_EN if tr_lang[l][0]]
+                tok_lang = float(np.mean([tD[i] + (tT[i] if l in trl else 0.0) for i, l in enumerate(NON_EN)]))
+                add_summary("language_lolo", sm["pt"], sm["lo"], sm["hi"], rate, tok_lang)
+                for row in lang_rows:
+                    if row["model"] == m and row["lang"] in tr_lang:
+                        row["acc_language_lolo"] = float(np.where(tr_lang[row["lang"]], cT[row["lang"]], cD[row["lang"]]).mean() * 100)
+                        row["rate_language_lolo"] = float(tr_lang[row["lang"]][0] * 100)
+
+        # ---------------- label-informed upper bounds and static low-tier baseline
+        vec_low = {l: (cT[l] if LANGS[l] == "low" else cD[l]).astype(np.float64) for l in NON_EN}
+        sm = bs.macro(vec_low)
+        add_summary("low_tier_static", sm["pt"], sm["lo"], sm["hi"], 5 / 11 * 100,
+                    float(np.mean([tT[i] if LANGS[l] == "low" else tD[i] for i, l in enumerate(NON_EN)])))
+        best = [l for l in NON_EN if aT_lang[l] > aD_lang[l]]
+        acc_h = float(np.mean([max(aD_lang[l], aT_lang[l]) for l in NON_EN]) * 100)
+        add_summary("best_static_label_informed", acc_h, np.nan, np.nan, len(best) / 11 * 100,
+                    float(np.mean([tT[i] if l in best else tD[i] for i, l in enumerate(NON_EN)])))
+        vec_or = {l: np.maximum(cD[l], cT[l]).astype(np.float64) for l in NON_EN}
+        sm = bs.macro(vec_or)
+        rate_or = float(np.mean([(cT[l] & ~cD[l]).mean() for l in NON_EN]) * 100)
+        add_summary("oracle", sm["pt"], sm["lo"], sm["hi"], rate_or,
+                    float(np.mean([tD[i] + (cT[l] & ~cD[l]).mean() * tT[i] for i, l in enumerate(NON_EN)])))
+
+        # ---------------- fold-partition sensitivity (20 random partitions, point estimates)
+        accs, rates_ = [], []
+        for s in range(N_PARTITIONS):
+            f_s = make_folds(P, a.folds, 100 + s)
+            p_s, _, _ = router_cv(m, D, cor, pas, W1, f_s, a.folds, [lam0], qgrid)
+            accs.append(p_s[lam0]["acc_l"][0].mean() * 100)
+            rates_.append(p_s[lam0]["rate_l"][0].mean() * 100)
+        fold_rows.append(dict(model=m, n_partitions=N_PARTITIONS, acc_min=min(accs), acc_max=max(accs),
+                              acc_mean=float(np.mean(accs)), rate_min=min(rates_), rate_max=max(rates_),
+                              rate_mean=float(np.mean(rates_))))
+
+        # ---------------- NLLB workload: unique passages + question blocks (items)
+        routed = pd_routed(marg, tau_pt, fold, pidx)
+        tot_items = tot_pass = 0
+        for li, l in enumerate(NON_EN):
+            n_items = int(routed[l].sum())
+            n_pass = int(len(np.unique(pidx[routed[l]])))
+            tot_items += n_items; tot_pass += n_pass
+            work_rows.append(dict(model=m, scope=l, items=n_items, passages=n_pass,
+                                  item_rate=n_items / N * 100, passage_rate=n_pass / P * 100))
+        item_rate_macro = float(np.mean([routed[l].sum() / N for l in NON_EN]) * 100)
+        pass_rate_macro = float(np.mean([len(np.unique(pidx[routed[l]])) / P for l in NON_EN]) * 100)
+        work_rows.append(dict(model=m, scope="__macro__", items=tot_items, passages=tot_pass,
+                              item_rate=item_rate_macro, passage_rate=pass_rate_macro))
+        work_rows.append(dict(model=m, scope="__all_TT__", items=N, passages=P, item_rate=100.0, passage_rate=100.0))
+
+        # ---------------- diagnostics: AUROC of margin vs D correct, mean margin, median tau
+        for li, l in enumerate(NON_EN):
+            fin = tau_pt[li][np.isfinite(tau_pt[li])]
+            diag_rows.append(dict(model=m, lang=l, tier=LANGS[l], mean_margin=s_lang[l],
+                                  auroc_margin_vs_Dcorrect=float(auroc(marg[l], cD[l])),
+                                  tau_median=float(np.median(fin)) if len(fin) else np.nan,
+                                  item_rate=float(rates_l[li] * 100),
+                                  passage_rate=float(len(np.unique(pidx[routed[l]])) / P * 100),
+                                  language_router_translates=bool(lang_router[lam0][0][l][0]),
+                                  language_router_theta=float(lang_router[lam0][1][l])))
+
+        # ---------------- hardware-neutral cost model
+        rho = float(rates_l.mean())
+        rho_N = pass_rate_macro / 100.0
+        saved = tokD - tokT
+        c_item = (tokD - (1 - rho) * tokT) / (1 - rho) if rho < 1 else np.inf
+        c_pass = (tokD - (1 - rho) * tokT) / (1 - rho_N) if rho_N < 1 else np.inf
+        cost_rows.append(dict(model=m, lam=lam0, acc=pt_acc, rate_item=rho * 100,
+                              rate_passage=rho_N * 100, tok_D=tokD, tok_TT=tokT,
+                              tok_router_item=float((tD + rates_l * tT).mean()),
+                              tok_language_router=float(np.mean(
+                                  [tD[i] + (tT[i] if lang_router[lam0][0][l][0] else 0.0)
+                                   for i, l in enumerate(NON_EN)])),
+                              alwaysTT_cheaper_than_D_if_c_lt=saved,
+                              breakeven_c_if_router_nllb_is_item_blocks=c_item,
+                              breakeven_c_if_router_nllb_is_passages=c_pass))
+
+    # ------------------------------------------------------------------ write outputs
+    summary = pd.DataFrame(summary_rows)
+    per_lang = pd.DataFrame(lang_rows)
+    diag = pd.DataFrame(diag_rows)
+    folds_df = pd.DataFrame(fold_rows)
+    work = pd.DataFrame(work_rows)
+    cost = pd.DataFrame(cost_rows)
+    comp = pd.DataFrame(compare_rows)
+    sweep = pd.DataFrame(sweep_rows)
+
+    summary.to_csv(OUT / f"router_summary_lam{lam0}.csv", index=False)
+    sweep.to_csv(OUT / "router_lambda_sweep.csv", index=False)
+    per_lang.to_csv(OUT / f"router_by_lang_lam{lam0}.csv", index=False)
+    diag.to_csv(OUT / "router_diagnostics.csv", index=False)
+    folds_df.to_csv(OUT / "router_fold_sensitivity.csv", index=False)
+    work.to_csv(OUT / "router_workload.csv", index=False)
+    cost.to_csv(OUT / "router_cost.csv", index=False)
+    comp.to_csv(OUT / "router_protocol_comparison.csv", index=False)
+
+    pd.set_option("display.width", 200)
+    print("=== protocol comparison (lambda = %.2f) ===" % lam0)
+    print(comp.round(2).to_string(index=False))
+    print("\n=== router summary (lambda = %.2f) ===" % lam0)
+    show = summary[~summary["method"].str.startswith("margin_pd_vs") & ~summary["method"].str.startswith("margin_pd_tier")]
+    print(show.round(2).to_string(index=False))
+    print("\n=== margin router vs baselines (95% CI, nested bootstrap) ===")
+    print(summary[summary["method"].str.startswith("margin_pd_vs")].round(2).to_string(index=False))
+    print("\n=== lambda sweep (point estimates) ===")
+    print(sweep.pivot_table(index=["model", "lam"], columns="method",
+                            values=["acc", "rate"]).round(2).to_string())
+    print("\n=== per-language diagnostics ===")
+    print(diag.round(3).to_string(index=False))
+    print("\n=== fold-partition sensitivity ===")
+    print(folds_df.round(2).to_string(index=False))
+    print("\n=== workload (NLLB unique passages vs question blocks) ===")
+    wshow = work[work["scope"].isin(["__macro__", "__all_TT__", "yor_Latn"])]
+    print(wshow.round(1).to_string(index=False))
+    print("\n=== cost model (scored tokens; no seconds) ===")
+    print(cost.round(1).to_string(index=False))
 
 
 if __name__ == "__main__":
